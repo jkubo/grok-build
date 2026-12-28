@@ -4,6 +4,10 @@
 # Nothing here pushes to a network remote.
 set -euo pipefail
 
+# Identity checks read the repo. The operator's global gitconfig must not answer them.
+export GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL_SYNC="$ROOT/scripts/sync-upstream.sh"
 WF="$ROOT/.github/workflows/sync-upstream.yml"
@@ -93,13 +97,17 @@ for ident in "${candidate_idents[@]}"; do
     || fail "candidate author or committer is not the public alias: $ident"
 done
 candidate_count="$(git -C "$ROOT" rev-list --count "${UPSTREAM_PIN}..HEAD")"
-[[ "$candidate_count" -eq 2 ]] || fail "expected 2 commits after upstream, got $candidate_count"
-[[ "$(git -C "$ROOT" rev-parse 'HEAD^^')" == "$UPSTREAM_PIN" ]] \
+[[ "$candidate_count" -eq 3 ]] || fail "expected 3 commits after upstream, got $candidate_count"
+[[ "$(git -C "$ROOT" rev-parse 'HEAD~3')" == "$UPSTREAM_PIN" ]] \
   || fail "product parent is not ${UPSTREAM_PIN}"
 
 PRISTINE=""
 EXEC_DIR=""
 SANDBOXES=()
+NOTICE_DIR=""
+SYNC_STATE_DIR=""
+LIVE_SYNC_LOG=""
+LIVE_SYNC_SNAP=""
 CANONICAL_ID="Jay Kubo <6161465+jkubo@users.noreply.github.com>"
 cleanup() {
   local d
@@ -112,8 +120,42 @@ cleanup() {
   for d in "${SANDBOXES[@]+"${SANDBOXES[@]}"}"; do
     rm -rf "$d"
   done
+  if [[ -n "$NOTICE_DIR" ]]; then
+    rm -rf "$NOTICE_DIR"
+  fi
+  if [[ -n "$SYNC_STATE_DIR" ]]; then
+    rm -rf "$SYNC_STATE_DIR"
+  fi
 }
 trap cleanup EXIT
+
+# Planned failures stay in this directory. A desktop notice fails the test.
+NOTICE_DIR="$(mktemp -d)"
+SYNC_STATE_DIR="$(mktemp -d)"
+export GROK_JKUBO_STATE="$SYNC_STATE_DIR"
+LIVE_SYNC_LOG="${XDG_STATE_HOME:-$HOME/.local/state}/grok-jkubo/sync.log"
+LIVE_SYNC_SNAP="$NOTICE_DIR/live.sync.log"
+if [[ -f "$LIVE_SYNC_LOG" ]]; then
+  cp -- "$LIVE_SYNC_LOG" "$LIVE_SYNC_SNAP"
+else
+  : >"$LIVE_SYNC_SNAP"
+fi
+cat >"$NOTICE_DIR/notify-send" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" >>"${NOTICE_LOG:?}"
+EOF
+chmod 755 "$NOTICE_DIR/notify-send"
+export NOTICE_LOG="$NOTICE_DIR/notices"
+: >"$NOTICE_LOG"
+PATH="$NOTICE_DIR:$PATH"
+export PATH
+# Arm a display when the session has none, then drop it. Skipping the drop
+# still calls notify-send, including on a headless run, and the test fails.
+if [[ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]]; then
+  export DISPLAY=:99
+fi
+unset DISPLAY
+unset WAYLAND_DISPLAY
 
 PRISTINE="$(mktemp -d -t grok-pristine-XXXX)"
 rmdir "$PRISTINE"
@@ -284,7 +326,9 @@ install_sync_bytes() {
   [[ -n "$EXEC_DIR" && -x "$EXEC_DIR/scripts/sync-upstream.sh" ]] \
     || fail "refusing to copy sync script before the executable checkout check"
   mkdir -p "$work/scripts"
-  cp -a "$EXEC_DIR/scripts/sync-upstream.sh" "$work/scripts/sync-upstream.sh"
+  [[ -x "$REAL_SYNC" ]] || fail "worktree sync script is not executable"
+  # Replay restores this copy. Use the worktree script so an uncommitted edit is the one under test.
+  cp -a "$REAL_SYNC" "$work/scripts/sync-upstream.sh"
   [[ -x "$work/scripts/sync-upstream.sh" ]] || fail "copied sync script is not executable"
   cmp -s "$REAL_SYNC" "$work/scripts/sync-upstream.sh" \
     || fail "fixture script is not the real sync script"
@@ -2166,4 +2210,16 @@ scenario_ignored_target_collision --no-pull-origin
 scenario_workingtree_attributes active
 scenario_workingtree_attributes active --no-pull-origin
 scenario_workingtree_attributes inactive
+
+if [[ -s "$NOTICE_LOG" ]]; then
+  fail "sync test sent a desktop notice"
+fi
+if [[ -f "$LIVE_SYNC_LOG" ]]; then
+  cmp -s -- "$LIVE_SYNC_LOG" "$LIVE_SYNC_SNAP" || fail "sync test wrote the live sync log"
+else
+  [[ ! -s "$LIVE_SYNC_SNAP" ]] || fail "live sync log disappeared"
+fi
+grep -F 'git am failed' "${GROK_JKUBO_STATE}/sync.log" >/dev/null \
+  || fail "temp sync log has no git am failed line"
+say "sync failures stayed in the temp state and sent no notice"
 say "all sync-upstream regressions passed"

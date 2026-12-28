@@ -83,6 +83,68 @@ usage() {
 log() { printf 'sync-upstream: %s\n' "$*"; }
 die() { printf 'sync-upstream: ERROR: %s\n' "$*" >&2; exit 1; }
 
+# Publish the program at dest.elf and the launcher at dest.
+# Each lands by a rename in dest's directory, so a start sees a complete file.
+# dest may already be the previous program. That program is copied to
+# dest.elf.prev after the staged program accepts --version, and not before.
+install_grok_bin() {
+  local bin="$1" dest="$2" launcher="$3"
+  local dir tmpelf tmplaunch prev src
+  [[ -n "$dest" && "$dest" != */ ]] || die "install destination is empty"
+  [[ -f "$bin" ]] || die "missing ${bin}"
+  [[ -f "$launcher" ]] || die "missing ${launcher}"
+  dir=$(dirname -- "$dest")
+  mkdir -p -- "$dir"
+  tmpelf=$(mktemp "${dir}/.grok-jkubo.elf.XXXXXX") || die "could not stage ${dest}.elf"
+  tmplaunch=$(mktemp "${dir}/.grok-jkubo.XXXXXX") || {
+    rm -f -- "$tmpelf"
+    die "could not stage ${dest}"
+  }
+  if ! cp -- "$bin" "$tmpelf" || ! cp -- "$launcher" "$tmplaunch" || ! chmod 755 -- "$tmpelf" "$tmplaunch"; then
+    rm -f -- "$tmpelf" "$tmplaunch"
+    die "could not stage ${dest}"
+  fi
+  # Refuse a program that cannot run. Live files, including dest.elf.prev, stay.
+  if ! "$tmpelf" --version </dev/null >/dev/null 2>&1; then
+    rm -f -- "$tmpelf" "$tmplaunch"
+    die "staged program failed --version"
+  fi
+  # Copy, then rename, so a start still sees a whole program until the new one lands.
+  src=""
+  if [[ -f "${dest}.elf" ]]; then
+    src="${dest}.elf"
+  elif [[ -f "$dest" ]]; then
+    src="$dest"
+  fi
+  if [[ -n "$src" ]]; then
+    prev=$(mktemp "${dir}/.grok-jkubo.prev.XXXXXX") || {
+      rm -f -- "$tmpelf" "$tmplaunch"
+      die "could not stage ${dest}.elf.prev"
+    }
+    if ! cp -- "$src" "$prev" || ! chmod 755 -- "$prev"; then
+      rm -f -- "$tmpelf" "$tmplaunch" "$prev"
+      die "could not copy the previous program"
+    fi
+    if ! mv -f -- "$prev" "${dest}.elf.prev"; then
+      rm -f -- "$tmpelf" "$tmplaunch" "$prev"
+      die "could not keep ${dest}.elf.prev"
+    fi
+  fi
+  # Program first. Until the launcher replaces dest, a start still runs the old program.
+  if ! mv -f -- "$tmpelf" "${dest}.elf"; then
+    rm -f -- "$tmpelf" "$tmplaunch"
+    die "could not publish ${dest}.elf"
+  fi
+  if ! mv -f -- "$tmplaunch" "$dest"; then
+    rm -f -- "$tmplaunch"
+    die "could not publish ${dest}"
+  fi
+}
+
+if [[ "${SYNC_UPSTREAM_SOURCE_ONLY:-}" == 1 ]]; then
+  return 0
+fi
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --push) DO_PUSH=1 ;;
@@ -1135,12 +1197,14 @@ fi
 if [[ "$DO_INSTALL" -eq 1 ]]; then
   bin="${ROOT}/target/release/xai-grok-pager"
   dest="${GROK_JKUBO_BIN:-$HOME/.local/bin/grok-jkubo}"
+  launcher="${ROOT}/fork/grok-jkubo-launcher.sh"
   [[ -x "$bin" ]] || die "missing ${bin}; pass --build"
   if [[ "$DO_DRY" -eq 1 ]]; then
-    log "dry-run: would install ${bin} -> ${dest}"
+    log "dry-run: would install ${bin} -> ${dest}.elf and ${launcher} -> ${dest}"
   else
-    install -m 755 "$bin" "$dest"
-    log "installed ${dest} ($("$dest" --version 2>/dev/null || echo ok))"
+    install_grok_bin "$bin" "$dest" "$launcher"
+    ver="$("$dest" --version 2>/dev/null)" || die "installed program failed --version"
+    log "installed ${dest} (${ver})"
     log "running TUI processes keep the old ELF until relaunch"
   fi
 fi
